@@ -1,0 +1,5 @@
+.git
+config.json
+PLAN.md
+*.md
+!README.md

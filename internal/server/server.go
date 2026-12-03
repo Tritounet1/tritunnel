@@ -1,119 +1,304 @@
-// Package server handles agent sessions and tunnel creation.
+// Package server accepts agent sessions and routes visitor traffic to them.
 package server
 
 import (
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
 	"tritunnel/internal/protocol"
+	"tritunnel/internal/transport"
 )
 
-type Server struct {
-	manager *Manager
-	domain  string
-	mux     *http.ServeMux
-	mu      sync.Mutex
-	closed  bool
-	conns   map[*websocket.Conn]struct{}
+// registerTimeout bounds how long a new session may stay unregistered.
+const registerTimeout = 10 * time.Second
+
+type Config struct {
+	// PublicURL is the gateway's public base, such as https://tunnel.example.com.
+	// Its host is the base domain; tunnels get <subdomain>.<host>.
+	PublicURL string
+	// Tokens lists the accepted agent tokens. Empty disables authentication.
+	Tokens []string
+	// TrustProxy keeps X-Forwarded-* values set by a reverse proxy in front.
+	TrustProxy bool
+	Logger     *log.Logger
 }
 
-func New(domain string) *Server {
-	s := &Server{manager: newManager(), domain: strings.Trim(domain, "."), mux: http.NewServeMux(), conns: make(map[*websocket.Conn]struct{})}
+type Server struct {
+	manager    *Manager
+	domain     string // base domain, lowercase, no port
+	scheme     string
+	port       string // public port, empty for the scheme default
+	tokens     [][]byte
+	trustProxy bool
+	logger     *log.Logger
+	mux        *http.ServeMux
+	proxy      http.Handler
+	transport  *http.Transport
+
+	mu       sync.Mutex
+	closed   bool
+	sessions map[*yamux.Session]struct{}
+}
+
+func New(config Config) (*Server, error) {
+	public, err := url.Parse(config.PublicURL)
+	if err != nil || (public.Scheme != "http" && public.Scheme != "https") || public.Hostname() == "" || (public.Path != "" && public.Path != "/") {
+		return nil, fmt.Errorf("public URL must look like https://tunnel.example.com, got %q", config.PublicURL)
+	}
+	logger := config.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	s := &Server{
+		manager:    newManager(),
+		domain:     strings.ToLower(strings.TrimSuffix(public.Hostname(), ".")),
+		scheme:     public.Scheme,
+		port:       public.Port(),
+		trustProxy: config.TrustProxy,
+		logger:     logger,
+		mux:        http.NewServeMux(),
+		sessions:   make(map[*yamux.Session]struct{}),
+	}
+	for _, token := range config.Tokens {
+		if token = strings.TrimSpace(token); token != "" {
+			s.tokens = append(s.tokens, []byte(token))
+		}
+	}
+	s.proxy, s.transport = s.newProxy()
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	s.mux.HandleFunc("GET /api/v1/connect", s.connect)
-	return s
+	return s, nil
 }
 
+// ServeHTTP sends tunnel hostnames to the proxy and everything else to the
+// control endpoints, so /health on a tunnel reaches the local application.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if subdomain, ok := s.subdomainOf(r.Host); ok {
+		s.serveTunnel(w, r, subdomain)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) subdomainOf(hostport string) (string, bool) {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	label, ok := strings.CutSuffix(host, "."+s.domain)
+	if !ok || label == "" || strings.Contains(label, ".") {
+		return "", false
+	}
+	return label, true
+}
+
+func (s *Server) tunnelURL(subdomain string) (hostname, address string) {
+	hostname = subdomain + "." + s.domain
+	address = s.scheme + "://" + hostname
+	if s.port != "" {
+		address += ":" + s.port
+	}
+	return hostname, address
 }
 
 func (s *Server) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
-	for conn := range s.conns {
-		_ = conn.Close()
+	sessions := make([]*yamux.Session, 0, len(s.sessions))
+	for session := range s.sessions {
+		sessions = append(sessions, session)
 	}
+	s.mu.Unlock()
+	for _, session := range sessions {
+		_ = session.Close()
+	}
+	s.transport.CloseIdleConnections()
+}
+
+func (s *Server) authorized(r *http.Request) bool {
+	if len(s.tokens) == 0 {
+		return true
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return false
+	}
+	match := 0
+	for _, accepted := range s.tokens {
+		match |= subtle.ConstantTimeCompare([]byte(token), accepted)
+	}
+	return match == 1
 }
 
 func (s *Server) connect(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		http.Error(w, "invalid or missing agent token", http.StatusUnauthorized)
+		return
+	}
 	upgrader := websocket.Upgrader{HandshakeTimeout: 5 * time.Second}
-	conn, err := upgrader.Upgrade(w, r, nil)
+	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	defer conn.Close()
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	session, err := yamux.Server(transport.NewConn(ws), transport.Config())
+	if err != nil {
+		_ = ws.Close()
 		return
 	}
-	s.conns[conn] = struct{}{}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.conns, conn)
-		s.mu.Unlock()
-	}()
-	conn.SetReadLimit(64 << 10)
-	var agentID string
-	defer func() { s.manager.unregisterAgent(agentID) }()
-	for {
-		_, data, err := conn.ReadMessage()
-		if err != nil {
-			return
+	defer session.Close()
+	if !s.track(session) {
+		return
+	}
+	defer s.untrack(session)
+	control, err := acceptControl(session)
+	if err != nil {
+		return
+	}
+	defer control.Close()
+	// Agents never open other streams: refuse them so they cannot pile up.
+	go func() {
+		for {
+			stream, err := session.AcceptStream()
+			if err != nil {
+				return
+			}
+			_ = stream.Close()
 		}
+	}()
+	var agentID string
+	defer func() {
+		if agentID != "" {
+			s.manager.unregisterAgent(agentID)
+			s.transport.CloseIdleConnections()
+			s.logger.Printf("agent %s disconnected", agentID)
+		}
+	}()
+	decoder := json.NewDecoder(control)
+	encoder := json.NewEncoder(control)
+	_ = control.SetReadDeadline(time.Now().Add(registerTimeout))
+	for {
 		var message protocol.Message
 		var response protocol.Message
-		if err := json.Unmarshal(data, &message); err != nil {
-			response = errorMessage("", "invalid_message", "expected a JSON message")
-		} else {
-			response = s.handle(message, &agentID)
-		}
-		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		if err := decoder.Decode(&message); err != nil {
+			var syntax *json.SyntaxError
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &syntax) && !errors.As(err, &typeErr) {
+				return
+			}
+			// The stream position is unknown after a syntax error: reply, then stop.
+			_ = encoder.Encode(errorMessage("", protocol.CodeInvalidMessage, "expected a JSON message"))
 			return
 		}
-		if err := conn.WriteJSON(response); err != nil {
+		wasRegistered := agentID != ""
+		response = s.handle(message, session, &agentID)
+		if !wasRegistered && agentID != "" {
+			_ = control.SetReadDeadline(time.Time{})
+			s.logger.Printf("agent %s connected from %s", agentID, r.RemoteAddr)
+		}
+		_ = control.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := encoder.Encode(response); err != nil {
 			return
 		}
 	}
 }
 
-func (s *Server) handle(message protocol.Message, agentID *string) protocol.Message {
+func acceptControl(session *yamux.Session) (*yamux.Stream, error) {
+	type result struct {
+		stream *yamux.Stream
+		err    error
+	}
+	accepted := make(chan result, 1)
+	go func() {
+		stream, err := session.AcceptStream()
+		accepted <- result{stream, err}
+	}()
+	select {
+	case got := <-accepted:
+		return got.stream, got.err
+	case <-time.After(registerTimeout):
+		_ = session.Close()
+		return nil, errors.New("agent did not open a control stream")
+	}
+}
+
+func (s *Server) track(session *yamux.Session) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.sessions[session] = struct{}{}
+	return true
+}
+
+func (s *Server) untrack(session *yamux.Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, session)
+}
+
+func (s *Server) handle(message protocol.Message, session *yamux.Session, agentID *string) protocol.Message {
 	switch message.Type {
 	case protocol.Register:
 		if *agentID != "" {
-			return errorMessage(message.RequestID, "already_registered", "agent is already registered")
+			return errorMessage(message.RequestID, protocol.CodeAlreadyRegistered, "agent is already registered")
 		}
-		agent := s.manager.registerAgent()
+		agent := s.manager.registerAgent(session)
 		*agentID = agent.ID
 		return newMessage(protocol.RegisterAck, message.RequestID, protocol.RegisterAckPayload{AgentID: agent.ID})
 	case protocol.CreateTunnel:
 		if *agentID == "" {
-			return errorMessage(message.RequestID, "not_registered", "register before creating a tunnel")
+			return errorMessage(message.RequestID, protocol.CodeNotRegistered, "register before creating a tunnel")
 		}
 		var request protocol.CreateTunnelPayload
 		if err := json.Unmarshal(message.Payload, &request); err != nil {
-			return errorMessage(message.RequestID, "invalid_payload", "expected a protocol and an integer port")
+			return errorMessage(message.RequestID, protocol.CodeInvalidPayload, "expected a protocol and an integer port")
 		}
 		tunnel, err := s.manager.createTunnel(*agentID, request)
 		if err != nil {
-			return errorMessage(message.RequestID, "invalid_tunnel", err.Error())
+			return tunnelErrorMessage(message.RequestID, err)
 		}
-		return newMessage(protocol.TunnelCreated, message.RequestID, protocol.TunnelCreatedPayload{ID: tunnel.ID, Hostname: tunnel.Subdomain + "." + s.domain})
-	case protocol.Ping:
-		return newMessage(protocol.Pong, message.RequestID, nil)
+		hostname, address := s.tunnelURL(tunnel.Subdomain)
+		s.logger.Printf("tunnel %s ready for agent %s", hostname, *agentID)
+		return newMessage(protocol.TunnelCreated, message.RequestID, protocol.TunnelCreatedPayload{ID: tunnel.ID, Subdomain: tunnel.Subdomain, Hostname: hostname, URL: address})
+	case protocol.CloseTunnel:
+		if *agentID == "" {
+			return errorMessage(message.RequestID, protocol.CodeNotRegistered, "register before closing a tunnel")
+		}
+		var request protocol.CloseTunnelPayload
+		if err := json.Unmarshal(message.Payload, &request); err != nil {
+			return errorMessage(message.RequestID, protocol.CodeInvalidPayload, "expected a tunnel id")
+		}
+		if err := s.manager.closeTunnel(*agentID, request.ID); err != nil {
+			return tunnelErrorMessage(message.RequestID, err)
+		}
+		return newMessage(protocol.TunnelClosed, message.RequestID, request)
 	default:
-		return errorMessage(message.RequestID, "unknown_type", "unsupported message type")
+		return errorMessage(message.RequestID, protocol.CodeUnknownType, "unsupported message type")
 	}
+}
+
+func tunnelErrorMessage(requestID string, err error) protocol.Message {
+	var failure *tunnelError
+	if errors.As(err, &failure) {
+		return errorMessage(requestID, failure.code, failure.message)
+	}
+	return errorMessage(requestID, protocol.CodeInvalidTunnel, err.Error())
 }
 
 func errorMessage(requestID, code, message string) protocol.Message {

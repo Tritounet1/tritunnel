@@ -1,17 +1,24 @@
 package server
 
 import (
+	"crypto/rand"
 	"errors"
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/yamux"
 	"tritunnel/internal/protocol"
 )
 
 type Agent struct {
 	ID          string
 	ConnectedAt time.Time
+	session     *yamux.Session
 }
 
 type Tunnel struct {
@@ -19,24 +26,50 @@ type Tunnel struct {
 	Subdomain string
 	AgentID   string
 	Protocol  string
+	Host      string
 	Port      int
 }
 
-// Manager owns active agents and tunnels. Connections belong to the server.
+// HostHeader is the Host the local service receives. Development servers
+// such as Vite reject unknown hosts, so the public name is not passed on.
+func (t Tunnel) HostHeader() string {
+	if t.Host == "localhost" || t.Host == "127.0.0.1" || t.Host == "::1" {
+		return fmt.Sprintf("localhost:%d", t.Port)
+	}
+	return net.JoinHostPort(t.Host, fmt.Sprint(t.Port))
+}
+
+// tunnelError carries the protocol error code returned to the agent.
+type tunnelError struct{ code, message string }
+
+func (e *tunnelError) Error() string { return e.message }
+
+func invalidTunnel(message string) error {
+	return &tunnelError{protocol.CodeInvalidTunnel, message}
+}
+
+var (
+	subdomainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	hostPattern      = regexp.MustCompile(`^[A-Za-z0-9.:-]{1,253}$`)
+)
+
+// Manager owns active agents and tunnels. It never does network I/O while
+// holding its lock: callers copy the session out and use it afterwards.
 type Manager struct {
-	mu      sync.RWMutex
-	agents  map[string]Agent
-	tunnels map[string]Tunnel
+	mu          sync.RWMutex
+	agents      map[string]Agent
+	tunnels     map[string]Tunnel
+	bySubdomain map[string]string
 }
 
 func newManager() *Manager {
-	return &Manager{agents: make(map[string]Agent), tunnels: make(map[string]Tunnel)}
+	return &Manager{agents: make(map[string]Agent), tunnels: make(map[string]Tunnel), bySubdomain: make(map[string]string)}
 }
 
-func (m *Manager) registerAgent() Agent {
+func (m *Manager) registerAgent(session *yamux.Session) Agent {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	agent := Agent{ID: uuid.NewString(), ConnectedAt: time.Now()}
+	agent := Agent{ID: uuid.NewString(), ConnectedAt: time.Now(), session: session}
 	m.agents[agent.ID] = agent
 	return agent
 }
@@ -48,24 +81,99 @@ func (m *Manager) unregisterAgent(id string) {
 	for tunnelID, tunnel := range m.tunnels {
 		if tunnel.AgentID == id {
 			delete(m.tunnels, tunnelID)
+			delete(m.bySubdomain, tunnel.Subdomain)
 		}
 	}
 }
 
 func (m *Manager) createTunnel(agentID string, request protocol.CreateTunnelPayload) (Tunnel, error) {
 	if request.Protocol != "http" {
-		return Tunnel{}, errors.New("only the http protocol is supported")
+		return Tunnel{}, invalidTunnel("only the http protocol is supported")
 	}
 	if request.Port < 1 || request.Port > 65535 {
-		return Tunnel{}, errors.New("port must be between 1 and 65535")
+		return Tunnel{}, invalidTunnel("port must be between 1 and 65535")
+	}
+	host := request.Host
+	if host == "" {
+		host = "localhost"
+	}
+	if !hostPattern.MatchString(host) {
+		return Tunnel{}, invalidTunnel("host must be a hostname or an IP address")
+	}
+	subdomain := strings.ToLower(request.Subdomain)
+	if subdomain != "" && !subdomainPattern.MatchString(subdomain) {
+		return Tunnel{}, invalidTunnel("subdomain must use 1 to 63 lowercase letters, digits or inner hyphens")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.agents[agentID]; !ok {
-		return Tunnel{}, errors.New("agent is not registered")
+		return Tunnel{}, invalidTunnel("agent is not registered")
 	}
-	id := uuid.NewString()
-	tunnel := Tunnel{ID: "tun_" + id, Subdomain: id, AgentID: agentID, Protocol: request.Protocol, Port: request.Port}
+	if subdomain == "" {
+		for subdomain == "" || m.bySubdomain[subdomain] != "" {
+			subdomain = randomSubdomain()
+		}
+	} else if _, taken := m.bySubdomain[subdomain]; taken {
+		return Tunnel{}, &tunnelError{protocol.CodeSubdomainTaken, fmt.Sprintf("subdomain %q is already in use", subdomain)}
+	}
+	tunnel := Tunnel{ID: "tun_" + uuid.NewString(), Subdomain: subdomain, AgentID: agentID, Protocol: request.Protocol, Host: host, Port: request.Port}
 	m.tunnels[tunnel.ID] = tunnel
+	m.bySubdomain[subdomain] = tunnel.ID
 	return tunnel, nil
 }
+
+func (m *Manager) closeTunnel(agentID, tunnelID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tunnel, ok := m.tunnels[tunnelID]
+	if !ok || tunnel.AgentID != agentID {
+		return &tunnelError{protocol.CodeUnknownTunnel, "this agent has no such tunnel"}
+	}
+	delete(m.tunnels, tunnelID)
+	delete(m.bySubdomain, tunnel.Subdomain)
+	return nil
+}
+
+// route returns the tunnel serving a subdomain and its agent's session.
+func (m *Manager) route(subdomain string) (Tunnel, *yamux.Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.lookupLocked(m.bySubdomain[subdomain])
+}
+
+func (m *Manager) tunnel(id string) (Tunnel, *yamux.Session, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.lookupLocked(id)
+}
+
+func (m *Manager) lookupLocked(id string) (Tunnel, *yamux.Session, bool) {
+	tunnel, ok := m.tunnels[id]
+	if !ok {
+		return Tunnel{}, nil, false
+	}
+	agent, ok := m.agents[tunnel.AgentID]
+	if !ok {
+		return Tunnel{}, nil, false
+	}
+	return tunnel, agent.session, true
+}
+
+func (m *Manager) counts() (agents, tunnels int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.agents), len(m.tunnels)
+}
+
+const subdomainAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+func randomSubdomain() string {
+	b := make([]byte, 10)
+	_, _ = rand.Read(b)
+	for i := range b {
+		b[i] = subdomainAlphabet[int(b[i])%len(subdomainAlphabet)]
+	}
+	return string(b)
+}
+
+var errTunnelGone = errors.New("tunnel is no longer connected")

@@ -1,0 +1,39 @@
+# Tritunnel gateway for Dokploy (Traefik v3 in front).
+# Set in Dokploy's Environment tab:
+#   TRITUNNEL_DOMAIN=tunnel.tritounet.fr
+#   TRITUNNEL_TOKENS=<long random token>   (openssl rand -hex 32)
+# Traefik needs a DNS-01 certificate resolver named "letsencrypt-ovh":
+# see docs/DEPLOY.md.
+services:
+  tritunnel:
+    build: .
+    restart: unless-stopped
+    environment:
+      TRITUNNEL_PUBLIC_URL: https://${TRITUNNEL_DOMAIN:?set TRITUNNEL_DOMAIN}
+      TRITUNNEL_TOKENS: ${TRITUNNEL_TOKENS:?set TRITUNNEL_TOKENS}
+      TRITUNNEL_TRUST_PROXY: "true"
+    expose:
+      - "8080"
+    networks:
+      - dokploy-network
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=dokploy-network
+      # HTTPS: the gateway itself and every tunnel subdomain.
+      - traefik.http.routers.tritunnel.rule=Host(`${TRITUNNEL_DOMAIN}`) || HostRegexp(`^[a-z0-9-]+\.${TRITUNNEL_DOMAIN}$$`)
+      - traefik.http.routers.tritunnel.entrypoints=websecure
+      - traefik.http.routers.tritunnel.tls=true
+      - traefik.http.routers.tritunnel.tls.certresolver=letsencrypt-ovh
+      - traefik.http.routers.tritunnel.tls.domains[0].main=${TRITUNNEL_DOMAIN}
+      - traefik.http.routers.tritunnel.tls.domains[0].sans=*.${TRITUNNEL_DOMAIN}
+      - traefik.http.routers.tritunnel.service=tritunnel
+      # HTTP: redirect to HTTPS.
+      - traefik.http.routers.tritunnel-http.rule=Host(`${TRITUNNEL_DOMAIN}`) || HostRegexp(`^[a-z0-9-]+\.${TRITUNNEL_DOMAIN}$$`)
+      - traefik.http.routers.tritunnel-http.entrypoints=web
+      - traefik.http.routers.tritunnel-http.middlewares=tritunnel-https
+      - traefik.http.middlewares.tritunnel-https.redirectscheme.scheme=https
+      - traefik.http.services.tritunnel.loadbalancer.server.port=8080
+
+networks:
+  dokploy-network:
+    external: true
