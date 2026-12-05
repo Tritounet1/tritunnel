@@ -1,4 +1,4 @@
 {
-  "server": "http://localhost:8080",
-  "token": ""
+  "server": "https://tunnel.example.com",
+  "token": "replace-with-an-agent-token"
 }
