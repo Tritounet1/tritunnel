@@ -59,6 +59,7 @@ func echoBackend(t *testing.T) (*httptest.Server, int) {
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"method": r.Method, "uri": r.RequestURI, "host": r.Host, "body": string(body),
 			"forwarded_host": r.Header.Get("X-Forwarded-Host"), "test": r.Header.Get("X-Test"),
+			"authorization": r.Header.Get("Authorization"),
 		})
 	}))
 	t.Cleanup(backend.Close)
@@ -440,8 +441,14 @@ func TestMCPTools(t *testing.T) {
 		return out
 	}
 	exposed := call("expose_port", map[string]any{"port": port, "subdomain": "site"})
-	if exposed["url"] != "http://site."+testDomain || exposed["listening"] != true {
+	if exposed["url"] != "http://site."+testDomain || exposed["listening"] != true || exposed["protected"] != false {
 		t.Fatalf("expose_port: %v", exposed)
+	}
+	if out := call("expose_port", map[string]any{"port": port, "subdomain": "secret", "password": "mcp password"}); out["protected"] != true {
+		t.Fatalf("expose_port with a password: %v", out)
+	}
+	if out := call("close_tunnel", map[string]any{"subdomain": "secret"}); out["closed"] != "secret" {
+		t.Fatalf("close_tunnel: %v", out)
 	}
 	if response, _ := get(t, gateway, "site."+testDomain, "/"); response.StatusCode != http.StatusCreated {
 		t.Fatalf("exposed site answered %d", response.StatusCode)
@@ -507,4 +514,141 @@ func waitCounts(t *testing.T, s *Server, agents, tunnels int) {
 	}
 	a, tu := s.manager.counts()
 	t.Fatalf("have %d agents and %d tunnels, want %d and %d", a, tu, agents, tunnels)
+}
+
+func getAuth(t *testing.T, gateway, host, path, user, password string) (*http.Response, string) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, gateway+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Host = host
+	request.SetBasicAuth(user, password)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	return response, string(body)
+}
+
+func TestPasswordProtectedTunnel(t *testing.T) {
+	_, gateway := testGateway(t)
+	_, port := echoBackend(t)
+	session := dial(t, gateway, "")
+	_, err := session.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "short", Password: "1234567"})
+	expectError(t, err, protocol.CodeInvalidTunnel)
+	tunnel, err := session.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "private", Password: "correct horse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tunnel.Protected {
+		t.Fatalf("tunnel not reported as protected: %+v", tunnel)
+	}
+	host := "private." + testDomain
+	response, body := get(t, gateway, host, "/")
+	if response.StatusCode != http.StatusUnauthorized || !strings.Contains(response.Header.Get("WWW-Authenticate"), "Basic") || strings.Contains(body, `"uri"`) {
+		t.Fatalf("no credentials: %d %q %s", response.StatusCode, response.Header.Get("WWW-Authenticate"), body)
+	}
+	if response, _ := getAuth(t, gateway, host, "/", "anyone", "wrong password"); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong password answered %d", response.StatusCode)
+	}
+	response, body = getAuth(t, gateway, host, "/", "anyone", "correct horse")
+	if response.StatusCode != http.StatusCreated || !strings.Contains(body, `"authorization":""`) {
+		t.Fatalf("right password: %d %s", response.StatusCode, body)
+	}
+}
+
+func TestStatusPage(t *testing.T) {
+	_, gateway := testGateway(t, "agent-token")
+	_, port := echoBackend(t)
+	session := dial(t, gateway, "agent-token")
+	if _, err := session.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "listed"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "locked", Password: "a long secret"}); err != nil {
+		t.Fatal(err)
+	}
+	get(t, gateway, "listed."+testDomain, "/")
+	if response, body := get(t, gateway, testDomain, "/"); response.StatusCode != http.StatusUnauthorized || strings.Contains(body, "listed") {
+		t.Fatalf("status page without token: %d %s", response.StatusCode, body)
+	}
+	if response, _ := getAuth(t, gateway, testDomain, "/", "admin", "wrong"); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status page with a wrong token answered %d", response.StatusCode)
+	}
+	response, body := getAuth(t, gateway, testDomain, "/", "admin", "agent-token")
+	if response.StatusCode != http.StatusOK || !strings.Contains(body, "http://listed."+testDomain) || !strings.Contains(body, "2 tunnel(s) open") {
+		t.Fatalf("status page: %d %s", response.StatusCode, body)
+	}
+	request, _ := http.NewRequest(http.MethodGet, gateway+"/api/v1/tunnels", nil)
+	request.Host = testDomain
+	request.Header.Set("Authorization", "Bearer agent-token")
+	apiResponse, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer apiResponse.Body.Close()
+	var status struct {
+		Agents  int          `json:"agents"`
+		Tunnels []TunnelInfo `json:"tunnels"`
+	}
+	if err := json.NewDecoder(apiResponse.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Agents != 1 || len(status.Tunnels) != 2 {
+		t.Fatalf("api: %+v", status)
+	}
+	listed, locked := status.Tunnels[0], status.Tunnels[1]
+	if listed.Subdomain != "listed" || listed.Requests != 1 || listed.LastRequest == nil || listed.Protected || !locked.Protected || locked.Requests != 0 {
+		t.Fatalf("api tunnels: %+v", status.Tunnels)
+	}
+}
+
+func TestSupervisorPasswordChangeRecreatesTunnel(t *testing.T) {
+	s, gateway := testGateway(t)
+	_, port := echoBackend(t)
+	supervisor := client.NewSupervisor(client.Options{Server: gateway}, t.Logf)
+	defer supervisor.Shutdown()
+	first, err := supervisor.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "site"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := supervisor.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "site", Password: "now private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID == first.ID || !second.Protected || second.URL != first.URL {
+		t.Fatalf("password change: %+v then %+v", first, second)
+	}
+	waitCounts(t, s, 1, 1)
+	if response, _ := get(t, gateway, "site."+testDomain, "/"); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("site still public: %d", response.StatusCode)
+	}
+}
+
+func TestSupervisorClosesIdleTunnels(t *testing.T) {
+	s, gateway := testGateway(t)
+	_, port := echoBackend(t)
+	supervisor := client.NewSupervisor(client.Options{Server: gateway}, t.Logf)
+	supervisor.IdleTimeout = 400 * time.Millisecond
+	defer supervisor.Shutdown()
+	if _, err := supervisor.Expose(context.Background(), client.TunnelSpec{Port: port, Subdomain: "busy"}); err != nil {
+		t.Fatal(err)
+	}
+	// Regular visits keep the tunnel open past its idle timeout.
+	for range 10 {
+		if response, _ := get(t, gateway, "busy."+testDomain, "/"); response.StatusCode != http.StatusCreated {
+			t.Fatalf("visited tunnel answered %d", response.StatusCode)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if list := supervisor.List(); len(list) != 1 {
+		t.Fatalf("visited tunnel was closed: %+v", list)
+	}
+	// Without visitors it closes.
+	waitCounts(t, s, 1, 0)
+	if list := supervisor.List(); len(list) != 0 {
+		t.Fatalf("idle tunnel still kept: %+v", list)
+	}
 }

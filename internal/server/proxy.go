@@ -26,6 +26,19 @@ func (s *Server) serveTunnel(w http.ResponseWriter, r *http.Request, subdomain s
 		writePage(w, http.StatusNotFound, "Tunnel not found", fmt.Sprintf("No tunnel is connected for %s.", hostname))
 		return
 	}
+	if tunnel.Protected() {
+		_, password, ok := r.BasicAuth()
+		if !ok || !tunnel.checkPassword(password) {
+			hostname, _ := s.tunnelURL(subdomain)
+			w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Basic realm=%q, charset="UTF-8"`, hostname))
+			writePage(w, http.StatusUnauthorized, "Password required", "This site is protected. Reload the page and enter its password (any user name).")
+			return
+		}
+		// The password was for the gateway: the local application never sees it.
+		r = r.Clone(r.Context())
+		r.Header.Del("Authorization")
+	}
+	tunnel.countRequest()
 	s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tunnelKey{}, tunnel)))
 }
 

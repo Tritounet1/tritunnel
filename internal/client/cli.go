@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/urfave/cli/v3"
 )
@@ -17,7 +18,7 @@ func RunCLI(ctx context.Context, args []string) error {
 	cmd := &cli.Command{
 		Name:    "tritunnel",
 		Usage:   "Expose local web services through a Tritunnel gateway",
-		Version: "0.3.0",
+		Version: "0.4.0",
 		Flags:   rootFlags(),
 		Commands: []*cli.Command{
 			{Name: "version", Usage: "Print the version", Action: func(ctx context.Context, cmd *cli.Command) error {
@@ -30,6 +31,7 @@ func RunCLI(ctx context.Context, args []string) error {
 				Usage:     "Expose a local HTTP service until interrupted",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "subdomain", Aliases: []string{"s"}, Usage: "fixed subdomain (random by default)"},
+					&cli.StringFlag{Name: "password", Usage: "require this password from visitors (HTTP Basic auth, any user name)", Sources: cli.EnvVars("TRITUNNEL_PASSWORD")},
 				},
 				Action: runHTTP,
 			},
@@ -39,6 +41,7 @@ func RunCLI(ctx context.Context, args []string) error {
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "listen", Usage: "serve MCP over HTTP on this address (path /mcp); stdio when empty", Sources: cli.EnvVars("TRITUNNEL_MCP_LISTEN")},
 					&cli.StringFlag{Name: "mcp-token", Usage: "bearer token required by the HTTP MCP endpoint", Sources: cli.EnvVars("TRITUNNEL_MCP_TOKEN")},
+					&cli.DurationFlag{Name: "idle-timeout", Value: 24 * time.Hour, Usage: "close tunnels without visitors for this long (0 keeps them)", Sources: cli.EnvVars("TRITUNNEL_IDLE_TIMEOUT")},
 				},
 				Action: runMCP,
 			},
@@ -76,13 +79,14 @@ func options(cmd *cli.Command) (Options, error) {
 
 func runHTTP(ctx context.Context, cmd *cli.Command) error {
 	if cmd.Args().Len() != 1 {
-		return errors.New("usage: tritunnel http [--subdomain NAME] PORT|HOST:PORT")
+		return errors.New("usage: tritunnel http [--subdomain NAME] [--password SECRET] PORT|HOST:PORT")
 	}
 	spec, err := parseTarget(cmd.Args().First())
 	if err != nil {
 		return err
 	}
 	spec.Subdomain = strings.ToLower(cmd.String("subdomain"))
+	spec.Password = cmd.String("password")
 	opts, err := options(cmd)
 	if err != nil {
 		return err
@@ -99,7 +103,11 @@ func runHTTP(ctx context.Context, cmd *cli.Command) error {
 		}
 		return err
 	}
-	fmt.Fprintf(out, "Forwarding %s -> http://%s\nPress Ctrl+C to stop.\n", tunnel.URL, tunnel.Target)
+	protected := ""
+	if tunnel.Protected {
+		protected = " (password protected)"
+	}
+	fmt.Fprintf(out, "Forwarding %s -> http://%s%s\nPress Ctrl+C to stop.\n", tunnel.URL, tunnel.Target, protected)
 	<-ctx.Done()
 	return nil
 }

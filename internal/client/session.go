@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,6 +35,9 @@ type TunnelSpec struct {
 	Port      int
 	Host      string // defaults to localhost
 	Subdomain string // empty for a random name
+	// Password, when set, makes visitors log in with HTTP Basic auth
+	// (any user name) before they reach the service.
+	Password string
 }
 
 func (s TunnelSpec) target() string {
@@ -50,6 +54,7 @@ type Tunnel struct {
 	Subdomain string `json:"subdomain"`
 	URL       string `json:"url"`
 	Target    string `json:"target"`
+	Protected bool   `json:"protected"`
 }
 
 // GatewayError is an error reported by the gateway, with its protocol code.
@@ -72,8 +77,28 @@ type Session struct {
 	encoder *json.Encoder
 	request sync.Mutex // one control exchange at a time
 
-	mu      sync.RWMutex
-	tunnels map[string]Tunnel
+	mu       sync.RWMutex
+	tunnels  map[string]Tunnel
+	activity map[string]*activity // by tunnel ID
+}
+
+// activity records when a visitor last sent data through a tunnel. Open
+// but silent connections (such as pooled keep-alive ones) do not count.
+type activity struct {
+	last atomic.Int64 // Unix nanoseconds, 0 before the first visit
+}
+
+type activityReader struct {
+	r        io.Reader
+	activity *activity
+}
+
+func (a activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.activity.last.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
 // Dial connects, registers and starts relaying gateway streams.
@@ -107,7 +132,7 @@ func Dial(ctx context.Context, options Options) (*Session, error) {
 		_ = mux.Close()
 		return nil, err
 	}
-	s := &Session{mux: mux, control: control, decoder: json.NewDecoder(control), encoder: json.NewEncoder(control), tunnels: make(map[string]Tunnel)}
+	s := &Session{mux: mux, control: control, decoder: json.NewDecoder(control), encoder: json.NewEncoder(control), tunnels: make(map[string]Tunnel), activity: make(map[string]*activity)}
 	stop := context.AfterFunc(ctx, func() { _ = mux.Close() })
 	defer stop()
 	if _, err := exchange[protocol.RegisterAckPayload](s, protocol.Register, protocol.RegisterAck, struct{}{}); err != nil {
@@ -129,7 +154,7 @@ func (s *Session) Expose(ctx context.Context, spec TunnelSpec) (Tunnel, error) {
 	stop := context.AfterFunc(ctx, func() { _ = s.control.SetDeadline(time.Now()) })
 	defer stop()
 	created, err := exchange[protocol.TunnelCreatedPayload](s, protocol.CreateTunnel, protocol.TunnelCreated,
-		protocol.CreateTunnelPayload{Protocol: "http", Port: spec.Port, Host: spec.Host, Subdomain: spec.Subdomain})
+		protocol.CreateTunnelPayload{Protocol: "http", Port: spec.Port, Host: spec.Host, Subdomain: spec.Subdomain, Password: spec.Password})
 	if err != nil {
 		if ctx.Err() != nil {
 			_ = s.Close()
@@ -137,9 +162,10 @@ func (s *Session) Expose(ctx context.Context, spec TunnelSpec) (Tunnel, error) {
 		}
 		return Tunnel{}, err
 	}
-	tunnel := Tunnel{ID: created.ID, Subdomain: created.Subdomain, URL: created.URL, Target: spec.target()}
+	tunnel := Tunnel{ID: created.ID, Subdomain: created.Subdomain, URL: created.URL, Target: spec.target(), Protected: spec.Password != ""}
 	s.mu.Lock()
 	s.tunnels[tunnel.ID] = tunnel
+	s.activity[tunnel.ID] = &activity{}
 	s.mu.Unlock()
 	return tunnel, nil
 }
@@ -157,8 +183,24 @@ func (s *Session) CloseTunnel(ctx context.Context, id string) error {
 	}
 	s.mu.Lock()
 	delete(s.tunnels, id)
+	delete(s.activity, id)
 	s.mu.Unlock()
 	return nil
+}
+
+// LastVisit reports when a visitor last sent data through a tunnel
+// (zero before the first visit).
+func (s *Session) LastVisit(id string) time.Time {
+	s.mu.RLock()
+	a := s.activity[id]
+	s.mu.RUnlock()
+	if a == nil {
+		return time.Time{}
+	}
+	if last := a.last.Load(); last != 0 {
+		return time.Unix(0, last)
+	}
+	return time.Time{}
 }
 
 // Done is closed when the connection to the gateway ends.
@@ -234,6 +276,7 @@ func (s *Session) relay(stream net.Conn) {
 	}
 	s.mu.RLock()
 	tunnel, ok := s.tunnels[header.TunnelID]
+	visits := s.activity[header.TunnelID]
 	s.mu.RUnlock()
 	if !ok {
 		writeBadGateway(stream, "This tunnel is closing.")
@@ -247,7 +290,7 @@ func (s *Session) relay(stream net.Conn) {
 	defer local.Close()
 	done := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(local, reader)
+		_, _ = io.Copy(local, activityReader{reader, visits})
 		_ = local.Close()
 		close(done)
 	}()

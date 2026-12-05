@@ -79,19 +79,23 @@ curl -I https://nimporte.tunnel.tritounet.fr     # 404 « Tunnel not found » en
 Le premier certificat peut prendre une à deux minutes (propagation du TXT).
 En cas d'échec, lire les logs du conteneur Traefik (`acme`, `ovh`).
 
+**Page d'état** : `https://tunnel.tritounet.fr/` liste les tunnels ouverts (URL,
+cible côté agent, cadenas si protégé par mot de passe, nombre de requêtes,
+dernière visite). Le navigateur demande un identifiant : n'importe quel nom
+d'utilisateur, et un des `TRITUNNEL_TOKENS` comme mot de passe. Même contenu en
+JSON : `curl -H "Authorization: Bearer <token>" https://tunnel.tritounet.fr/api/v1/tunnels`.
+
 ## 5. Client dans le conteneur de la boucle agentique
 
-Construire l'image client sur le VPS, depuis ce dépôt :
-
-```bash
-docker build --target client -t tritunnel-client .
-```
-
-Puis, dans le Dockerfile de l'application agentique :
+Dans le Dockerfile de l'application agentique, copier le binaire depuis
+l'image publiée par la CI :
 
 ```dockerfile
-COPY --from=tritunnel-client /usr/local/bin/tritunnel /usr/local/bin/tritunnel
+COPY --from=ghcr.io/tritounet1/tritunnel:latest /usr/local/bin/tritunnel /usr/local/bin/tritunnel
 ```
+
+Le détail (MCP, mots de passe, fermeture automatique) est dans
+[AGENT_INTEGRATION.md](AGENT_INTEGRATION.md).
 
 Variables d'environnement du conteneur agentique :
 

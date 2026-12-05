@@ -21,26 +21,22 @@ Code source du client : https://github.com/Tritounet1/tritunnel (branche `main`)
 
 ## 1. Binaire dans l'image
 
-Le binaire est statique (Go, `CGO_ENABLED=0`) : il marche dans n'importe quelle
-image Linux (Debian, Alpine, Ubuntu…), de même architecture que le VPS.
-Ajouter une étape de build au Dockerfile de la boucle :
+Le binaire est publié dans l'image `ghcr.io/tritounet1/tritunnel` (publique,
+reconstruite à chaque push sur `main`, linux/amd64 et linux/arm64). Il est
+statique (Go, `CGO_ENABLED=0`) : il marche dans n'importe quelle image Linux
+(Debian, Alpine, Ubuntu…). Une ligne suffit dans le Dockerfile de la boucle :
 
 ```dockerfile
-FROM golang:1.25-alpine AS tritunnel
-RUN apk add --no-cache git \
- && git clone --depth 1 https://github.com/Tritounet1/tritunnel /src
-WORKDIR /src
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tritunnel ./cmd/tritunnel
-
-# … étapes existantes de l'image de la boucle …
-# dans l'étape finale :
-COPY --from=tritunnel /tritunnel /usr/local/bin/tritunnel
+COPY --from=ghcr.io/tritounet1/tritunnel:latest /usr/local/bin/tritunnel /usr/local/bin/tritunnel
 ```
 
-Note : `go install github.com/...@latest` ne marche **pas** (le module Go
-s'appelle `tritunnel`, pas son chemin GitHub) : il faut cloner puis builder.
+Pour figer une version, remplacer `latest` par un tag `sha-<commit>` (liste
+des tags : https://github.com/Tritounet1/tritunnel/pkgs/container/tritunnel).
+Si un build multi-stage depuis les sources est déjà en place, il marche
+toujours, mais n'est plus nécessaire.
 
-Vérification après build : `docker run --rm <image> tritunnel version`.
+Vérification après build : `docker run --rm <image> tritunnel version`
+(0.4.0 ou plus).
 
 ## 2. Configuration (variables d'environnement)
 
@@ -72,14 +68,21 @@ immédiate (`the gateway refused the agent token`).
 
 | Outil | Entrée | Sortie |
 |---|---|---|
-| `expose_port` | `port` (requis), `subdomain` (optionnel, aléatoire sinon), `host` (optionnel, défaut `localhost`) | `url`, `subdomain`, `target`, `listening` (un serveur répond-il déjà sur le port), `note` |
-| `list_tunnels` | — | `tunnels` : liste avec `url`, `subdomain`, `target`, `online` |
+| `expose_port` | `port` (requis), `subdomain` (optionnel, aléatoire sinon), `host` (optionnel, défaut `localhost`), `password` (optionnel, 8 à 128 caractères) | `url`, `subdomain`, `target`, `listening` (un serveur répond-il déjà sur le port), `protected`, `note` |
+| `list_tunnels` | — | `tunnels` : liste avec `url`, `subdomain`, `target`, `online`, `protected`, `last_activity` |
 | `close_tunnel` | `subdomain` | `closed` |
 
 Comportement utile à connaître :
 - `expose_port` rappelé avec le même sous-domaine et le même port renvoie
   l'URL existante (idempotent) ; même sous-domaine sur un autre port → erreur
-  `subdomain_taken`.
+  `subdomain_taken`. Avec un autre mot de passe, le tunnel est recréé avec le
+  nouveau (même URL).
+- Avec `password`, la passerelle demande une authentification HTTP Basic :
+  n'importe quel nom d'utilisateur, et ce mot de passe. Le site ne voit jamais
+  l'en-tête `Authorization`.
+- Un tunnel ouvert par MCP se ferme seul après **24 h sans visite**
+  (`--idle-timeout` ou `TRITUNNEL_IDLE_TIMEOUT`, ex. `2h` ; `0` = jamais). Une
+  visite = des données envoyées par un visiteur (requête, message WebSocket).
 - Si la connexion à la passerelle tombe, le client se reconnecte seul (backoff
   1 s → 30 s) et recrée les tunnels **sous les mêmes sous-domaines**.
 - Les tunnels vivent **tant que le processus `tritunnel mcp` vit**.
@@ -149,8 +152,10 @@ ceux encore ouverts.
 > (en arrière-plan, écoutant sur localhost ou 0.0.0.0), puis appelle
 > `expose_port` avec son port et un sous-domaine court et parlant. Donne
 > l'URL renvoyée à l'utilisateur. Si `listening` est faux, le serveur n'est
-> pas encore prêt : vérifie qu'il tourne. Ferme le tunnel avec
-> `close_tunnel` quand le site n'est plus utile.
+> pas encore prêt : vérifie qu'il tourne. Si le site ne doit pas être
+> public, passe un `password` (8 caractères minimum) et donne-le à
+> l'utilisateur avec l'URL. Ferme le tunnel avec `close_tunnel` quand le site
+> n'est plus utile.
 
 ## 5. Critères de fin
 
@@ -167,7 +172,8 @@ ceux encore ouverts.
 | Symptôme | Cause probable |
 |---|---|
 | `the gateway refused the agent token` | `TRITUNNEL_TOKEN` absent ou différent de `TRITUNNEL_TOKENS` côté passerelle |
-| Page 404 « Tunnel not found » | aucun tunnel ouvert sous ce nom (processus MCP terminé ?) |
+| Page 404 « Tunnel not found » | aucun tunnel ouvert sous ce nom (processus MCP terminé ? fermé après 24 h sans visite ?) |
+| Page 401 « Password required » | tunnel protégé : entrer n'importe quel nom et le mot de passe passé à `expose_port` |
 | Page 502 « Local service unreachable » | le site ne répond pas sur le port indiqué dans le conteneur |
 | `subdomain_taken` | nom déjà utilisé par un autre tunnel ; en choisir un autre ou fermer l'ancien |
 | Les outils MCP n'apparaissent pas (stdio) | rien ne doit écrire sur stdout à part le protocole ; le binaire n'est pas dans le `PATH` |

@@ -52,6 +52,9 @@ type CreateTunnelPayload struct {
 	Host string `json:"host,omitempty"`
 	// Subdomain asks for a fixed name. Empty means a random one.
 	Subdomain string `json:"subdomain,omitempty"`
+	// Password, when set, makes the gateway require HTTP Basic auth with
+	// this password (any user name) before visitors reach the tunnel.
+	Password string `json:"password,omitempty"`
 }
 
 type TunnelCreatedPayload struct {

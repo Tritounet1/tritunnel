@@ -81,6 +81,8 @@ func New(config Config) (*Server, error) {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	s.mux.HandleFunc("GET /api/v1/connect", s.connect)
+	s.mux.HandleFunc("GET /{$}", s.statusPage)
+	s.mux.HandleFunc("GET /api/v1/tunnels", s.statusJSON)
 	return s, nil
 }
 
@@ -130,14 +132,16 @@ func (s *Server) Close() {
 	s.transport.CloseIdleConnections()
 }
 
+// authorized checks the agent token sent as "Authorization: Bearer <token>".
 func (s *Server) authorized(r *http.Request) bool {
 	if len(s.tokens) == 0 {
 		return true
 	}
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return false
-	}
+	return ok && s.validToken(token)
+}
+
+func (s *Server) validToken(token string) bool {
 	match := 0
 	for _, accepted := range s.tokens {
 		match |= subtle.ConstantTimeCompare([]byte(token), accepted)

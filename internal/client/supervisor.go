@@ -15,6 +15,8 @@ import (
 type TunnelStatus struct {
 	Tunnel
 	Online bool `json:"online"`
+	// LastActivity is the last visit, or the creation time before any.
+	LastActivity time.Time `json:"last_activity"`
 }
 
 // Supervisor keeps a session to the gateway and the tunnels asked of it.
@@ -25,6 +27,9 @@ type Supervisor struct {
 	logf    func(format string, args ...any)
 	// MinBackoff and MaxBackoff bound the delay between reconnections.
 	MinBackoff, MaxBackoff time.Duration
+	// IdleTimeout closes a tunnel that had no visitor for this long.
+	// Zero keeps tunnels until they are closed. Set it before Expose.
+	IdleTimeout time.Duration
 
 	mu      sync.Mutex
 	session *Session
@@ -34,9 +39,10 @@ type Supervisor struct {
 }
 
 type kept struct {
-	spec   TunnelSpec
-	tunnel Tunnel
-	online bool
+	spec     TunnelSpec
+	tunnel   Tunnel
+	online   bool
+	lastSeen time.Time // last visit, or creation
 }
 
 func NewSupervisor(options Options, logf func(format string, args ...any)) *Supervisor {
@@ -55,10 +61,16 @@ func (s *Supervisor) Expose(ctx context.Context, spec TunnelSpec) (Tunnel, error
 		return Tunnel{}, errors.New("tunnel supervisor is closed")
 	}
 	if existing, ok := s.wanted[spec.Subdomain]; ok && spec.Subdomain != "" {
-		if existing.spec.target() == spec.target() {
+		if existing.spec.target() != spec.target() {
+			return Tunnel{}, &GatewayError{Code: protocol.CodeSubdomainTaken, Message: "this agent already uses subdomain " + spec.Subdomain + " for " + existing.spec.target()}
+		}
+		if existing.spec.Password == spec.Password {
 			return existing.tunnel, nil
 		}
-		return Tunnel{}, &GatewayError{Code: protocol.CodeSubdomainTaken, Message: "this agent already uses subdomain " + spec.Subdomain + " for " + existing.spec.target()}
+		// Same site, new password: recreate the tunnel with it.
+		if err := s.closeLocked(ctx, spec.Subdomain, existing); err != nil {
+			return Tunnel{}, err
+		}
 	}
 	session, err := s.sessionLocked(ctx)
 	if err != nil {
@@ -69,7 +81,7 @@ func (s *Supervisor) Expose(ctx context.Context, spec TunnelSpec) (Tunnel, error
 		return Tunnel{}, err
 	}
 	spec.Subdomain = tunnel.Subdomain
-	s.wanted[tunnel.Subdomain] = &kept{spec: spec, tunnel: tunnel, online: true}
+	s.wanted[tunnel.Subdomain] = &kept{spec: spec, tunnel: tunnel, online: true, lastSeen: time.Now()}
 	return tunnel, nil
 }
 
@@ -81,6 +93,10 @@ func (s *Supervisor) Close(ctx context.Context, subdomain string) error {
 	if !ok {
 		return &GatewayError{Code: protocol.CodeUnknownTunnel, Message: "no tunnel uses subdomain " + subdomain}
 	}
+	return s.closeLocked(ctx, subdomain, entry)
+}
+
+func (s *Supervisor) closeLocked(ctx context.Context, subdomain string, entry *kept) error {
 	delete(s.wanted, subdomain)
 	if entry.online && s.session != nil {
 		if err := s.session.CloseTunnel(ctx, entry.tunnel.ID); err != nil {
@@ -99,7 +115,8 @@ func (s *Supervisor) List() []TunnelStatus {
 	defer s.mu.Unlock()
 	list := make([]TunnelStatus, 0, len(s.wanted))
 	for _, entry := range s.wanted {
-		list = append(list, TunnelStatus{Tunnel: entry.tunnel, Online: entry.online})
+		s.refreshLocked(entry)
+		list = append(list, TunnelStatus{Tunnel: entry.tunnel, Online: entry.online, LastActivity: entry.lastSeen})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Subdomain < list[j].Subdomain })
 	return list
@@ -161,9 +178,46 @@ func (s *Supervisor) restoreLocked(ctx context.Context, session *Session) {
 	}
 }
 
-// watch retries offline tunnels while the session lives, then reconnects.
+// refreshLocked moves lastSeen forward to the session's last visit.
+func (s *Supervisor) refreshLocked(entry *kept) {
+	if !entry.online || s.session == nil {
+		return
+	}
+	if last := s.session.LastVisit(entry.tunnel.ID); last.After(entry.lastSeen) {
+		entry.lastSeen = last
+	}
+}
+
+// expireLocked closes the tunnels idle for longer than IdleTimeout.
+func (s *Supervisor) expireLocked(ctx context.Context) {
+	if s.IdleTimeout <= 0 {
+		return
+	}
+	for subdomain, entry := range s.wanted {
+		s.refreshLocked(entry)
+		if idle := time.Since(entry.lastSeen); idle >= s.IdleTimeout {
+			if err := s.closeLocked(ctx, subdomain, entry); err != nil {
+				s.logf("closing idle tunnel %s: %v", subdomain, err)
+				continue
+			}
+			s.logf("tunnel %s closed after %s without visitors", entry.tunnel.URL, s.IdleTimeout)
+		}
+	}
+}
+
+// checkInterval is how often watch retries restores and expires idle tunnels.
+func (s *Supervisor) checkInterval() time.Duration {
+	interval := 5 * time.Second
+	if s.IdleTimeout > 0 {
+		interval = min(interval, max(s.IdleTimeout/4, 10*time.Millisecond))
+	}
+	return interval
+}
+
+// watch retries offline tunnels and expires idle ones while the session
+// lives, then reconnects.
 func (s *Supervisor) watch(session *Session) {
-	retry := time.NewTicker(5 * time.Second)
+	retry := time.NewTicker(s.checkInterval())
 	defer retry.Stop()
 	for {
 		select {
@@ -174,6 +228,7 @@ func (s *Supervisor) watch(session *Session) {
 			if s.session == session {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				s.restoreLocked(ctx, session)
+				s.expireLocked(ctx)
 				cancel()
 			}
 			s.mu.Unlock()

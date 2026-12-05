@@ -19,6 +19,7 @@ type exposeInput struct {
 	Port      int    `json:"port" jsonschema:"TCP port of the local web server to publish"`
 	Subdomain string `json:"subdomain,omitempty" jsonschema:"stable name for the public URL: lowercase letters, digits and inner hyphens; random when omitted"`
 	Host      string `json:"host,omitempty" jsonschema:"host the web server listens on, seen from this machine; defaults to localhost"`
+	Password  string `json:"password,omitempty" jsonschema:"optional password (8 to 128 characters) visitors must enter, with any user name, before seeing the site; omit for a public site"`
 }
 
 type exposeOutput struct {
@@ -26,6 +27,7 @@ type exposeOutput struct {
 	Subdomain string `json:"subdomain"`
 	Target    string `json:"target" jsonschema:"local address the tunnel forwards to"`
 	Listening bool   `json:"listening" jsonschema:"whether something answered on the local address when the tunnel was created"`
+	Protected bool   `json:"protected" jsonschema:"whether visitors must enter the password"`
 	Note      string `json:"note,omitempty"`
 }
 
@@ -43,16 +45,22 @@ type closeOutput struct {
 
 // NewMCPServer returns an MCP server whose tools manage supervisor's tunnels.
 func NewMCPServer(supervisor *Supervisor, version string) *mcp.Server {
+	lifetime := "The site keeps the same URL while the tunnel stays open; close it with close_tunnel when done."
+	if supervisor.IdleTimeout > 0 {
+		lifetime = fmt.Sprintf("The site keeps the same URL while the tunnel stays open. A tunnel without visitors for %s closes by itself; close it with close_tunnel when done.", supervisor.IdleTimeout)
+	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "tritunnel", Version: version}, &mcp.ServerOptions{
 		Instructions: "Publish web servers running on this machine at a public HTTPS URL. " +
 			"Start the web server first, then call expose_port with its port and a short subdomain. " +
-			"The site keeps the same URL while the tunnel stays open; close it with close_tunnel when done.",
+			"Pass a password when the site should not be public. " + lifetime,
 	})
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "expose_port",
-		Description: "Publish a local web server at https://<subdomain>.<gateway domain>. Calling it again with the same subdomain and port returns the existing URL. WebSockets and hot reload work through the tunnel; the local server receives Host: localhost:<port>.",
+		Name: "expose_port",
+		Description: "Publish a local web server at https://<subdomain>.<gateway domain>. Calling it again with the same subdomain and port returns the existing URL " +
+			"(or recreates the tunnel when the password changes). With a password, visitors log in with any user name and that password. " +
+			"WebSockets and hot reload work through the tunnel; the local server receives Host: localhost:<port>.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in exposeInput) (*mcp.CallToolResult, exposeOutput, error) {
-		spec := TunnelSpec{Port: in.Port, Host: strings.TrimSpace(in.Host), Subdomain: strings.ToLower(strings.TrimSpace(in.Subdomain))}
+		spec := TunnelSpec{Port: in.Port, Host: strings.TrimSpace(in.Host), Subdomain: strings.ToLower(strings.TrimSpace(in.Subdomain)), Password: in.Password}
 		if spec.Port < 1 || spec.Port > 65535 {
 			return nil, exposeOutput{}, errors.New("port must be between 1 and 65535")
 		}
@@ -60,15 +68,20 @@ func NewMCPServer(supervisor *Supervisor, version string) *mcp.Server {
 		if err != nil {
 			return nil, exposeOutput{}, err
 		}
-		out := exposeOutput{URL: tunnel.URL, Subdomain: tunnel.Subdomain, Target: tunnel.Target, Listening: listening(tunnel.Target)}
+		out := exposeOutput{URL: tunnel.URL, Subdomain: tunnel.Subdomain, Target: tunnel.Target, Listening: listening(tunnel.Target), Protected: tunnel.Protected}
+		var notes []string
 		if !out.Listening {
-			out.Note = fmt.Sprintf("Nothing answers on %s yet: visitors get a 502 page until the web server starts there.", tunnel.Target)
+			notes = append(notes, fmt.Sprintf("Nothing answers on %s yet: visitors get a 502 page until the web server starts there.", tunnel.Target))
 		}
+		if supervisor.IdleTimeout > 0 {
+			notes = append(notes, fmt.Sprintf("The tunnel closes after %s without visitors.", supervisor.IdleTimeout))
+		}
+		out.Note = strings.Join(notes, " ")
 		return nil, out, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_tunnels",
-		Description: "List the tunnels this agent keeps open, with their public URL and local target.",
+		Description: "List the tunnels this agent keeps open, with their public URL, local target, whether they are password protected and their last visit.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listOutput, error) {
 		return nil, listOutput{Tunnels: supervisor.List()}, nil
 	})
@@ -102,6 +115,7 @@ func runMCP(ctx context.Context, cmd *cli.Command) error {
 	// stdout carries the MCP protocol in stdio mode: log to stderr only.
 	logger := log.New(cmd.Root().ErrWriter, "tritunnel: ", log.LstdFlags)
 	supervisor := NewSupervisor(opts, logger.Printf)
+	supervisor.IdleTimeout = cmd.Duration("idle-timeout")
 	defer supervisor.Shutdown()
 	server := NewMCPServer(supervisor, cmd.Root().Version)
 	listen := cmd.String("listen")
